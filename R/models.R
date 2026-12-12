@@ -1,4 +1,5 @@
 library(mvgam)
+library(matrixStats)
 
 # Shared model settings and output handling for the sliding window analysis.
 # Which models are run is set in config.yaml.
@@ -106,6 +107,47 @@ na_scores <- function(species_list, species_set, test_start, horizon = 12) {
   score_df
 }
 
+# Calculate the log predictive density for each observation. Sum across observations
+# and return a single value
+get_lpd <- function(model, include_forecast = FALSE) {
+  ll <- as.matrix(
+    logLik(model, include_forecast = include_forecast)
+  )
+  
+  ll <- ll[, colSums(is.na(ll)) == 0, drop = FALSE] # Remove entirely missing log-likelihoods
+  
+  lpd_pointwise <- matrixStats::colLogSumExps(ll) -
+    log(nrow(ll))
+  sum(lpd_pointwise)
+}
+
+#Calculate Posterior Predictive stats
+pp_stats <- function(model) {
+  pp_check(model, ndraws = 500)$data |>
+    group_by(is_y, rep_id) |>
+    summarise(
+      mean = mean(value),
+      sd = sd(value),
+      prop_zero = mean(value == 0),
+      max = max(value),
+      .groups = "drop"
+    ) |>
+    pivot_longer(
+      cols = c(mean, sd, prop_zero, max),
+      names_to = "statistic",
+      values_to = "value"
+    ) |>
+    group_by(statistic) |>
+    summarise(
+      observed = first(value[is_y]),
+      predicted = mean(value[!is_y]),
+      lower = quantile(value[!is_y], 0.025),
+      upper = quantile(value[!is_y], 0.975),
+      discrepancy = predicted - observed,
+      .groups = "drop"
+    )
+}
+
 # Score and summarize a fitted model, tagging each output with the window
 # and species it came from so results can be combined across windows.
 evaluate_model <- function(
@@ -130,6 +172,8 @@ evaluate_model <- function(
   ))
 
   model_summary <- summary(model)
+  model_summary$lpd <- get_lpd(model)
+  model_summary$pp <- pp_stats(model)
   model_summary$test_start_newmoonnumber <- test_start
   model_summary$species_set <- species_set
   model_summary$species_list <- species_str
